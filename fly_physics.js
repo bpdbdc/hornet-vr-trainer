@@ -37,8 +37,8 @@ export function CL(a, flaps = 0) {
   const c = clRaw(Math.min(ax, Math.PI));
   return x < 0 ? -0.85 * c : c;
 }
-export function CD(a, cl, mach, gear, flaps) {
-  const cd0 = 0.027 + 0.026 * gear + 0.012 * flaps;
+export function CD(a, cl, mach, gear, flaps, sb = 0) {
+  const cd0 = 0.027 + 0.026 * gear + 0.012 * flaps + 0.05 * sb;
   const wave = 0.034 * smooth(0.85, 1.15, mach) * (1 - 0.4 * smooth(1.3, 2.2, mach));
   const ax = Math.abs(a);
   return cd0 + wave + 0.115 * cl * cl + 1.25 * Math.sin(ax) ** 2 * smooth(0.3, 0.7, ax);
@@ -55,6 +55,10 @@ function invCL(target, flaps) {         // monotonic range [aMin, aMax]
 const V3 = THREE.Vector3, Q = THREE.Quaternion;
 const _a = new V3(), _b = new V3(), _c = new V3(), _q1 = new Q(), _q2 = new Q();
 const AX_X = new V3(1, 0, 0), AX_Y = new V3(0, 1, 0), AX_FWD = new V3(0, 0, -1);
+// stick shaping: soft around the centre (fine corrections), full authority at the stops
+export const shape = (x, e) => { const c = clamp(x, -1, 1); return c * (1 - e) + c * c * c * e; };
+export const ATC = { kp: 0.25, ki: 0.01 };
+export const FCS = { rollMax: 2.6, rollTau: 0.26, rollExpo: 0.55, pitchExpo: 0.45, gOnsetUp: 4.0, gOnsetDn: 6.0, alphaTau: 0.28, alphaRate: 0.65 };
 
 export class Flight {
   constructor(terrain) {
@@ -68,7 +72,7 @@ export class Flight {
     this.eng = { mil: 0.6, ab: 0 };
     this.gear = 0; this.flaps = 0; this.probe = 0;
     this.nz = 1; this.agl = 0; this.crashReason = ''; this.events = [];
-    this.thrust = 0; this.flameout = false;
+    this.thrust = 0; this.flameout = false; this.sb = 0; this.nzCmd = 1; this.surf = { stab: 0, ail: 0, rud: 0 };
   }
   get mass() { return AC.mEmpty + this.fuel; }
   get speed() { return this.mode === 'ground' ? this.g.speed : this.vel.length(); }
@@ -90,11 +94,13 @@ export class Flight {
       this.vel.copy(f).multiplyScalar(speed);
       this.qw.setFromUnitVectors(AX_FWD, f);
       this.qw.multiply(_q1.setFromAxisAngle(AX_FWD, bank));
-      this.alpha = 0.06; this.gear = 0; this.flaps = 0;
+      this.gear = 0; this.flaps = 0;
+      const { rho } = atmo(y), q = 0.5 * rho * speed * speed;                  // trimmed AoA for 1 g
+      this.alpha = invCL((AC.mEmpty + (fuel ?? this.fuel)) * G / Math.cos(bank) / Math.max(q * AC.S, 1), 0);
     }
     if (fuel !== undefined) this.fuel = fuel;
     if (lever !== undefined) { this.lever = lever; this.eng.mil = lever <= 0.75 ? 0.04 + 0.96 * Math.pow(lever / 0.75, 1.15) : 1; this.eng.ab = lever > 0.75 ? (lever - 0.75) / 0.25 : 0; }
-    this.p = 0; this.flameout = false;
+    this.p = 0; this.flameout = false; this.sb = 0; this.nzCmd = 1;
     this.updateBody();
   }
 
@@ -153,25 +159,32 @@ export class Flight {
     const vhat = _a.copy(s.vel).multiplyScalar(1 / V);
     const fw = _b.copy(AX_FWD).applyQuaternion(s.qw);
     s.qw.premultiply(_q1.setFromUnitVectors(fw, vhat)).normalize();
-    // roll rate command
+    // roll rate command (shaped stick, rate reduced at high AoA and low speed, smooth build-up)
     const sp = clamp(1 - 0.6 * clamp(s.alpha / 0.5, 0, 1), 0.3, 1) * clamp((V - 55) / 85, 0.25, 1);
-    const pCmd = inp.roll * 3.6 * sp;
-    s.p += (pCmd - s.p) * (1 - Math.exp(-dt / 0.15));
+    const rollIn = shape(inp.roll, FCS.rollExpo), pitchIn = shape(inp.pitch, FCS.pitchExpo);
+    const pCmd = rollIn * FCS.rollMax * sp;
+    const stopping = Math.abs(pCmd) < Math.abs(s.p) - 0.05 || pCmd * s.p < 0;
+    s.p += (pCmd - s.p) * (1 - Math.exp(-dt / (stopping ? FCS.rollTau * 0.55 : FCS.rollTau)));
     s.qw.multiply(_q1.setFromAxisAngle(AX_FWD, s.p * dt)).normalize();
     const hv = _c.copy(AX_Y).applyQuaternion(s.qw);                 // lift direction (wind-frame up)
 
-    // g-command pitch with level-turn compensation
+    // g-command pitch with level-turn compensation, g onset rate limited, AoA follows with a lag
     const hy = hv.y;
     const nzh = hy > 0.35 ? 1 / hy : hy > 0 ? 2.857 * (hy / 0.35) : 0;
-    const sp_ = clamp(inp.pitch, -1, 1);
-    const nzc = clamp(sp_ >= 0 ? nzh + sp_ * (AC.nzMax - nzh) : nzh + sp_ * (nzh - AC.nzMin), AC.nzMin, AC.nzMax);
-    const clReq = nzc * m * G / Math.max(q * AC.S, 250 * AC.S);
+    const nzT = clamp(pitchIn >= 0 ? nzh + pitchIn * (AC.nzMax - nzh) : nzh + pitchIn * (nzh - AC.nzMin), AC.nzMin, AC.nzMax);
+    s.nzCmd += clamp(nzT - s.nzCmd, -FCS.gOnsetDn * dt, FCS.gOnsetUp * dt);
+    const clReq = s.nzCmd * m * G / Math.max(q * AC.S, 250 * AC.S);
     const aCmd = invCL(clReq, s.flaps);
-    const da = clamp((aCmd - s.alpha) * 6.5, -1.4, 1.4);
+    const da = clamp((aCmd - s.alpha) / FCS.alphaTau, -FCS.alphaRate, FCS.alphaRate);
     s.alpha += da * dt;
+    // control surface positions (visual only)
+    s.surf.stab += (clamp(-pitchIn * 0.35 - (aCmd - s.alpha) * 0.8, -0.42, 0.42) - s.surf.stab) * (1 - Math.exp(-dt / 0.08));
+    s.surf.ail += (clamp(rollIn * 0.4, -0.4, 0.4) - s.surf.ail) * (1 - Math.exp(-dt / 0.06));
+    s.surf.rud += (clamp(rollIn * 0.12, -0.3, 0.3) - s.surf.rud) * (1 - Math.exp(-dt / 0.1));
 
     // forces
-    const cl = CL(s.alpha, s.flaps), cd = CD(s.alpha, cl, mach, s.gear, s.flaps);
+    s.sb = clamp(s.sb + clamp((inp.brake ? 1 : 0) - s.sb, -dt / 1.2, dt / 1.2), 0, 1);
+    const cl = CL(s.alpha, s.flaps), cd = CD(s.alpha, cl, mach, s.gear, s.flaps, s.sb);
     const T = s.engine(dt, inp.lever ?? s.lever, rho, mach);
     const qb = _q2.copy(s.qw).multiply(_q1.setFromAxisAngle(AX_X, s.alpha));
     const fwdB = new V3().copy(AX_FWD).applyQuaternion(qb);
@@ -215,7 +228,10 @@ export class Flight {
     s.autoConfig(dt, 0, V, refuelNear);
     s.agl = 0;
     const T = s.engine(dt, inp.lever ?? s.lever, rho, V / a);
-    const lever = clamp(inp.pitch, -1, 1);
+    const lever = shape(inp.pitch, FCS.pitchExpo);
+    s.surf.stab += (clamp(-lever * 0.35, -0.42, 0.42) - s.surf.stab) * (1 - Math.exp(-dt / 0.08));
+    s.surf.ail += (clamp(inp.roll * 0.4, -0.4, 0.4) - s.surf.ail) * (1 - Math.exp(-dt / 0.06));
+    s.sb = clamp(s.sb + clamp((inp.brake ? 1 : 0) - s.sb, -dt / 1.2, dt / 1.2), 0, 1);
     // rotation
     const auth = clamp((V * V) / (70 * 70), 0, 1);
     const thT = lever > 0.05 && V > 50 ? lever * 0.24 * auth : 0;
@@ -223,7 +239,7 @@ export class Flight {
     g.theta += clamp(thT - g.theta, -rate * dt, rate * dt);
     g.theta = clamp(g.theta, 0, 0.26);
     const cl = CL(g.theta, s.flaps), lift = cl * q * AC.S;
-    const cd = CD(g.theta, cl, V / a, s.gear, s.flaps);
+    const cd = CD(g.theta, cl, V / a, s.gear, s.flaps, s.sb);
     const gh = s.terrain.heightAt(s.pos.x, s.pos.z);
     const onField = Math.abs(s.pos.x - AIRFIELD.x) < AIRFIELD.flatHalfX && Math.abs(s.pos.z - AIRFIELD.z) < AIRFIELD.flatHalfZ;
     const onRunway = Math.abs(s.pos.x - AIRFIELD.x) < AIRFIELD.halfWid && Math.abs(s.pos.z - AIRFIELD.z) < AIRFIELD.halfLen + 200;
@@ -251,7 +267,7 @@ export class Flight {
       const f = new V3(Math.sin(g.psi), 0, -Math.cos(g.psi));
       s.vel.set(f.x * g.speed, 1.2, f.z * g.speed);
       s.qw.setFromUnitVectors(AX_FWD, s.vel.clone().normalize());
-      s.alpha = g.theta - Math.asin(clamp(s.vel.y / s.vel.length(), -1, 1)); s.p = 0; s.gearWant = 1;
+      s.alpha = g.theta - Math.asin(clamp(s.vel.y / s.vel.length(), -1, 1)); s.p = 0; s.gearWant = 1; s.nzCmd = 1.05;
       s.event('liftoff');
     }
   }
@@ -277,6 +293,7 @@ export class Tanker {
     this.bank = Math.atan(this.V * w / G);
     this.q.setFromAxisAngle(AX_Y, -this.psi).multiply(_q1.setFromAxisAngle(AX_FWD, this.bank));
   }
+  get ias() { return this.V * Math.sqrt(atmo(this.alt).rho / RHO0); }
   toWorld(rel, out = new V3()) { return out.copy(rel).applyQuaternion(this.q).add(this.pos); }
   toLocal(world, out = new V3()) { return out.copy(world).sub(this.pos).applyQuaternion(_q2.copy(this.q).invert()); }
   wobble(out) {
@@ -320,7 +337,7 @@ export class Tanker {
     for (const wp of worldPts) {
       const p = this.toLocal(wp, new V3());
       if (Math.abs(p.x) < 2.7 && Math.abs(p.y) < 2.7 && p.z > -22 && p.z < 21) return true;                      // fuselage
-      if (Math.abs(p.x) < 21 && Math.abs(p.y + 0.6) < 0.9 && p.z > -3 && p.z < 8) return true;                  // wing
+      if (Math.abs(p.x) < 20.5 && Math.abs(p.y + 0.3) < 1.1 && p.z > -6.5 + Math.abs(p.x) * 0.6 && p.z < 2.2 + Math.abs(p.x) * 0.37) return true;   // swept wing
       if (Math.abs(p.x) < 7 && Math.abs(p.y - 4) < 4.2 && p.z > 15 && p.z < 22) return true;                    // tail
     }
     return false;
@@ -331,14 +348,20 @@ export class Tanker {
 export class Sim {
   constructor(terrain) {
     this.terrain = terrain; this.fl = new Flight(terrain); this.tk = new Tanker();
-    this.input = { pitch: 0, roll: 0, lever: 0.6 };
+    this.input = { pitch: 0, roll: 0, lever: 0.6, brake: false };
+    this.atc = { on: false, target: 0, i: 0 }; this.atcBrake = false;
     this.msgs = []; this.t = 0; this.crashT = 0; this.spawnMode = 'air'; this.connected = false; this.tankerDist = 1e9;
     this.reset('air');
+  }
+  setAtc(on) {
+    const f = this.fl; if (on && f.mode !== 'air') return;
+    this.atc.on = on; if (on) { this.atc.target = Math.round(f.ias / 0.5144 / 5) * 5 * 0.5144; this.atc.i = 0; }
+    this.say(on ? `AUTO-GAZ ${Math.round(this.atc.target / 0.5144)} kt` : 'AUTO-GAZ coupé', 3);
   }
   say(text, dur = 4) { this.msgs.push({ text, until: this.t + dur }); if (this.msgs.length > 4) this.msgs.shift(); }
   reset(mode = this.spawnMode) {
     this.spawnMode = mode; this.helpT = this.t + 16; this.msgs.length = 0; const f = this.fl, tk = this.tk;
-    this.input.pitch = this.input.roll = 0; this.crashT = 0; this.connected = false; tk.state = 'idle'; tk.lock = 0;
+    this.input.pitch = this.input.roll = 0; this.input.brake = false; this.atc.on = false; this.crashT = 0; this.connected = false; tk.state = 'idle'; tk.lock = 0;
     if (mode === 'runway') {
       f.place({ x: 0, y: 0, z: AIRFIELD.halfLen - 100, heading: 0, ground: true, fuel: 3600, lever: 0 });
       f.pos.y = AIRFIELD.elev + AC.eyeH; this.input.lever = 0;
@@ -368,7 +391,25 @@ export class Sim {
       if (this.crashT > 4) this.reset(this.spawnMode === 'runway' ? 'runway' : this.spawnMode);
       return;
     }
-    f.step(dt, { ...this.input, lever: this.input.lever }, this.tankerDist < 2500);
+    if (this.atc.on) {
+      if (f.mode !== 'air') this.atc.on = false;
+      else {     // auto-throttle: PI on indicated airspeed, MIL max
+        // model-based: thrust needed for the wanted acceleration, then the lever that gives it (MIL max)
+        const { rho, a } = atmo(f.pos.y), V = Math.max(f.vel.length(), 30), sig = Math.sqrt(rho / RHO0), q = 0.5 * rho * V * V;
+        const e = this.atc.target - f.ias;
+        this.atc.i = clamp(this.atc.i + e * dt * ATC.ki, -0.6, 0.6);
+        const aWant = clamp(e * ATC.kp + this.atc.i, -3, 3) / sig;
+        const cl = CL(f.alpha, f.flaps), drag = CD(f.alpha, cl, V / a, f.gear, f.flaps, f.sb) * q * AC.S;
+        const Treq = f.mass * (aWant + G * f.vel.y / V) + drag;
+        const lapse = Math.pow(rho / RHO0, 0.75) * (1 + 0.15 * Math.min(V / a, 1.6));
+        const mil = clamp(Treq / (lapse * AC.tMil), 0.04, 1);
+        this.input.lever = clamp(0.75 * Math.pow((mil - 0.04) / 0.96, 1 / 1.15), 0.0, 0.75);
+        this.atcBrake = e < -8 * 0.5144 && Treq < lapse * AC.tMil * 0.04 - 4000;     // big slow-down: speed brake out
+      }
+    }
+    if (!this.atc.on) this.atcBrake = false;
+    const inp = this.atcBrake ? { ...this.input, brake: true } : this.input;
+    f.step(dt, inp, this.tankerDist < 2500);
     f.updateBody();
     const tip = AC.probeTip.clone().applyQuaternion(f.qb).add(f.pos);
     const was = this.connected;

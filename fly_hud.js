@@ -81,8 +81,10 @@ export class HUD {
     stroke(GREEN, 3); SR(70, cy - 30, 130, 52); text(String(Math.round(ias)), 135, cy - 3, 38);
     text('KT', 135, cy - 52, 22, 'center', DIM);
     text('M ' + f.mach.toFixed(2), 135, cy + 48, 28);
-    text('G ' + f.nz.toFixed(1), 100, cy + 100, 28, 'left', f.nz > 6.5 ? AMBER : GREEN);
-    text('AOA ' + (f.alpha * 57.2958).toFixed(1), 100, cy + 136, 26, 'left', alphaDeg > 25 ? RED : GREEN);
+    if (sim.atc.on) { SR(70, cy - 96, 130, 34); text('ATC ' + Math.round(sim.atc.target * KT), 135, cy - 79, 24, 'center', GREEN); }
+    if (sim.tankerDist < 4000 && f.mode === 'air') { const d = Math.round(ias - tk.ias * KT); text((d >= 0 ? '+' : '') + d + ' kt', 135, cy + 78, 24, 'center', Math.abs(d) < 8 ? GREEN : AMBER); }
+    text('G ' + f.nz.toFixed(1), 100, cy + 108, 28, 'left', f.nz > 6.5 ? AMBER : GREEN);
+    text('AOA ' + (f.alpha * 57.2958).toFixed(1), 100, cy + 142, 26, 'left', alphaDeg > 25 ? RED : GREEN);
     SR(SZ - 215, cy - 30, 150, 52); text(String(Math.round(alt / 10) * 10), SZ - 140, cy - 3, 38);
     text('FT', SZ - 140, cy - 52, 22, 'center', DIM);
     const vsr = Math.round(vs / 100) * 100; text((vsr >= 0 ? '+' : '') + vsr + ' FPM', SZ - 140, cy + 48, 26);
@@ -93,11 +95,11 @@ export class HUD {
     stroke(GREEN, 2); SR(bx, by, bw, 22);
     c.fillStyle = lever > 0.75 ? AMBER : GREEN; c.shadowBlur = 0; c.globalAlpha = 0.9; c.fillRect(bx + 2, by + 2, (bw - 4) * lever, 18); c.globalAlpha = 1;
     stroke(GREEN, 2); line(bx + bw * 0.75, by - 6, bx + bw * 0.75, by + 28);
-    text(lever > 0.75 ? 'POST-COMBUSTION' : lever < 0.04 ? 'RALENTI' : 'GAZ ' + Math.round(Math.min(1, lever / 0.75) * 100) + '%', cx, by + 44, 24, 'center', lever > 0.75 ? AMBER : GREEN);
+    text((sim.atc.on ? 'AUTO · ' : '') + (lever > 0.75 ? 'POST-COMBUSTION' : lever >= 0.749 ? 'MIL' : lever < 0.04 ? 'RALENTI' : 'GAZ ' + Math.round(Math.min(1, lever / 0.75) * 100) + '%'), cx, by + 44, 24, 'center', lever > 0.75 ? AMBER : GREEN);
     const lowFuel = f.fuel < 700 && (Math.floor(this.t * 2) % 2 === 0);
     text('CARB ' + Math.round(f.fuel) + ' KG', cx, by + 78, 28, 'center', f.fuel < 700 ? (lowFuel ? RED : AMBER) : GREEN);
     const sys = [];
-    if (f.gear > 0.5) sys.push(f.gear > 0.95 ? 'TRAIN' : 'TRAIN ▼'); if (f.probe > 0.5) sys.push('PERCHE');
+    if (f.gear > 0.5) sys.push(f.gear > 0.95 ? 'TRAIN' : 'TRAIN ▼'); if (f.probe > 0.5) sys.push('PERCHE'); if (f.sb > 0.2) sys.push('AÉROFREIN');
     if (sys.length) text(sys.join('  '), cx, by + 112, 24, 'center', DIM);
 
     // ---------------- navigation markers
@@ -124,8 +126,8 @@ export class HUD {
     if (f.mode === 'air') mark(f.pos.x + dxR, AIRFIELD.elev, f.pos.z + dzR, 'PISTE ' + (dR / 1000).toFixed(1), DIM);
     const dT = sim.tankerDist;
     if (f.mode === 'air' && dT < 60000) {
-      let col = DIM; let lbl = 'RAVITO ' + (dT / 1000).toFixed(1);
-      if (dT < 3000) lbl = 'RAVITO ' + Math.round(dT) + ' m';
+      const col = DIM, tkKt = Math.round(tk.ias * KT);
+      const lbl = 'RAVITO ' + tkKt + ' kt · ' + (dT < 3000 ? Math.round(dT) + ' m' : (dT / 1000).toFixed(1) + ' km');
       mark(tk.pos.x, tk.pos.y, tk.pos.z, lbl, col);
       if (dT < 700) {
         const bw2 = tk.toWorld(tk.basket);
@@ -163,8 +165,9 @@ export class HUD {
     if (sim.helpT > sim.t && f.mode !== 'crashed') {
       const a = Math.min(1, (sim.helpT - sim.t) / 3);
       c.globalAlpha = a;
-      text('MAIN DROITE (gâchette/grip) : MANCHE — incline la manette', cx, SZ - 335, 22, 'center', DIM);
-      text('MAIN GAUCHE (gâchette/grip) : GAZ — pousse / tire', cx, SZ - 308, 22, 'center', DIM);
+      text('DROITE : gâchette maintenue + incliner = MANCHE', cx, SZ - 362, 22, 'center', DIM);
+      text('GAUCHE : joystick = GAZ · clic = AUTO-GAZ', cx, SZ - 335, 22, 'center', DIM);
+      text('gâchette gauche = AÉROFREIN', cx, SZ - 308, 22, 'center', DIM);
       text('A vol · B ravitailleur · X piste · Y recentrer', cx, SZ - 281, 22, 'center', DIM);
       c.globalAlpha = 1;
     }

@@ -6,23 +6,29 @@ Simulateur de **vol** du F/A-18C dans le navigateur du Quest : cockpit 3D, modè
 | Main | Geste | Effet |
 |---|---|---|
 | **Droite** | maintenir gâchette *ou* grip, puis **incliner la manette** comme un joystick | manche : avant/arrière = tangage, gauche/droite = roulis |
-| **Gauche** | maintenir gâchette *ou* grip, puis **pousser / tirer la main** (20 cm = toute la course) | gaz (cran MIL puis post-combustion au bout de la course) |
-| Gauche | stick haut / bas | gaz, par petites touches |
+| Droite | joystick (sans rien maintenir) | manche de secours |
+| **Gauche** | **joystick haut / bas** | **gaz** (progressif ; arrêt au cran MIL, relâcher puis repousser pour la post-combustion) |
+| Gauche | clic du joystick | **auto-gaz** : garde la vitesse ; le joystick change alors la vitesse affichée (ATC sur le HUD) |
+| Gauche | gâchette maintenue | aérofrein |
 | A / B / X | boutons | départ : en vol / derrière le ravitailleur / sur la piste |
 | Y | bouton | recentrer le siège |
 
-Sans maintenir la gâchette, le manche revient au neutre (le stick droit sert alors de manche de secours). Train, volets, perche et freins sont **automatiques**.
-
-Clavier (PC) : flèches = manche, W / S = gaz, 1 / 2 / 3 = départ, souris = regarder.
+Train, volets, perche et freins de roues sont **automatiques**. Clavier (PC) : flèches = manche, W / S = gaz, Espace = aérofrein, T = auto-gaz, V = vue extérieure, 1 / 2 / 3 = départ, souris = regarder.
 
 ## Vol
-- Le manche commande la **charge** (g) et la vitesse de roulis, comme sur un vrai Hornet : manche au neutre = trajectoire conservée (virage à plat compensé).
-- Décollage : gaz à fond, tirer le manche vers soi vers 135 kt. Atterrissage : approche ~150 kt, PAPI à gauche de la piste, arrondi, les freins s'activent gaz au ralenti.
-- Ravitaillement : le ravitailleur tourne en orbite à 15 000 ft. La perche sort toute seule à moins de 2,5 km. Mets la pointe de la perche dans le panier (cercle sur le HUD) en approchant à moins de ~14 m/s. Feux du pod : rouge, ambre (prêt), vert (transfert).
+- Commandes de vol électriques façon Hornet : le manche commande la **charge (g)** et la **vitesse de roulis**, avec une réponse douce au centre (expo) et une montée progressive (g et roulis lissés). Manche au neutre = trajectoire conservée.
+- Sensibilité réglable : `?sens=1.3` (plus sensible) ou `?sens=0.8` (plus doux).
+- Décollage : gaz à fond, tirer le manche vers 135 kt. Atterrissage : ~150 kt, PAPI à gauche de la piste, freins automatiques gaz au ralenti.
+- Ravitaillement : orbite à 15 000 ft. Une **étiquette au-dessus du ravitailleur** et le HUD donnent sa **vitesse en kt** ; sous ta vitesse, le HUD affiche l'écart (+/- kt). Astuce : clic sur le joystick gauche pour l'auto-gaz, puis cale la vitesse sur celle du ravitailleur. La perche sort seule à moins de 2,5 km ; feux du pod rouge / ambre (prêt) / vert (transfert).
+
+## Avion et décor
+- Avion complet autour du cockpit : nez, verrière (arceau, rétroviseurs), LEX, ailes avec becs, volets et ailerons animés, dérives et gouvernes de direction, stabilisateurs monoblocs, aérofrein dorsal, perche, AIM-9 en bout d'aile, réservoirs, siège éjectable, manche et manette des gaz qui bougent.
+- Écrans allumés : moteur et carburant (gauche), HSI avec piste et ravitailleur (droite), carte mobile (central).
+- Décor : relief, champs en parcelles avec haies, forêts avec arbres 3D près du sol, villages, roches, neige, mer avec reflets et écume, brume, piste avec marques de pneus et balisage, ravitailleur détaillé.
 
 ## Fichiers
-`index.html` + `fly_*.js` : le simulateur (`fly_physics.js` = modèle de vol, `fly_terrain.js` = terrain, `fly_world.js` = décor / ravitailleur, `fly_hud.js`, `fly_input.js`, `fly_audio.js`, `fly_main.js`). Le cockpit utilise `cockpit.glb`.
-Paramètres d'URL : `?lite` (terrain plus léger), `?scale=0.8` (résolution VR), `?fov=1` (foveation), `?spawn=tanker`.
+`index.html` + `fly_*.js` : `fly_physics.js` (modèle de vol), `fly_input.js` (commandes), `fly_terrain.js` (terrain), `fly_decor.js` (arbres, villages), `fly_world.js` (ciel, piste, ravitailleur), `fly_aircraft.js` (avion, cockpit, écrans), `fly_hud.js`, `fly_audio.js`, `fly_main.js`. Réutilise `cockpit.glb`, `cockpit_meta.json`, `throttle.js` et `BufferGeometryUtils.js` du dépôt.
+Paramètres d'URL : `?lite` (terrain plus léger), `?scale=0.8` (résolution VR), `?fov=1` (foveation), `?spawn=tanker`, `?sens=1.2`.
 
 ## Ancien module d'entraînement
 Le module d'entraînement cold start / systèmes d'origine reste disponible dans `trainer.html`.

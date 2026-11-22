@@ -56,8 +56,49 @@ export function rawHeight(wx, wz) {
   return h + (AIRFIELD.elev - h) * w;
 }
 
+// ---- shared noise atlas (RGBA 512², tileable): R fine fbm, G patches fbm, B field cell id, A field border distance
+export const ATLAS = 512;
+export const NS = { mid: 3000, field: 4096, d1: 400, macro: 9000 };      // world sizes (m) of one atlas tile per use
+export function makeAtlas() {
+  const S = ATLAS, d = new Uint8Array(S * S * 4), C = 16;
+  const pts = [];
+  for (let j = 0; j < C; j++) for (let i = 0; i < C; i++) pts.push([(i + 0.15 + 0.7 * hash2(i, j, 91)) / C, (j + 0.15 + 0.7 * hash2(i, j, 92)) / C, hash2(i, j, 93)]);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const u = x / S, v = y / S, k = (y * S + x) * 4;
+    d[k] = Math.round(255 * fbm(u, v, 8, 6, 101));
+    d[k + 1] = Math.round(255 * fbm(u, v, 4, 5, 202));
+    const ci = Math.floor(u * C), cj = Math.floor(v * C); let d1 = 9, d2 = 9, id = 0;
+    for (let oj = -1; oj <= 1; oj++) for (let oi = -1; oi <= 1; oi++) {
+      const ii = ((ci + oi) % C + C) % C, jj = ((cj + oj) % C + C) % C, p_ = pts[jj * C + ii];
+      const px = p_[0] + Math.floor((ci + oi) / C), py = p_[1] + Math.floor((cj + oj) / C);
+      const dx = u - px, dy = v - py, dd = Math.hypot(dx, dy);
+      if (dd < d1) { d2 = d1; d1 = dd; id = p_[2]; } else if (dd < d2) d2 = dd;
+    }
+    d[k + 2] = Math.round(255 * id);
+    d[k + 3] = Math.round(255 * Math.min(1, (d2 - d1) * C * 1.2));
+  }
+  return d;
+}
+function sampleAtlas(a, wx, wz, size, ch) {       // bilinear, repeat — matches the GPU's base mip level
+  const fx = (wx / size) * ATLAS - 0.5, fz = (wz / size) * ATLAS - 0.5;
+  const x0 = Math.floor(fx), z0 = Math.floor(fz), tx = fx - x0, tz = fz - z0;
+  const W = (i) => ((i % ATLAS) + ATLAS) % ATLAS, i0 = W(x0), i1 = W(x0 + 1), j0 = W(z0), j1 = W(z0 + 1);
+  const g = (i, j) => a[(j * ATLAS + i) * 4 + ch] / 255;
+  return (g(i0, j0) * (1 - tx) + g(i1, j0) * tx) * (1 - tz) + (g(i0, j1) * (1 - tx) + g(i1, j1) * tx) * tz;
+}
+
 export class Terrain {
-  constructor() { this.h = new Float32Array(N * N); this.ready = false; }
+  constructor() { this.h = new Float32Array(N * N); this.ready = false; this.atlas = null; }
+  atlasAt(x, z, size, ch) { return sampleAtlas(this.atlas, x, z, size, ch); }
+  normalY(x, z) {
+    const e = TEXEL, gx = (this.heightAt(x + e, z) - this.heightAt(x - e, z)) / (2 * e), gz = (this.heightAt(x, z + e) - this.heightAt(x, z - e)) / (2 * e);
+    return 1 / Math.sqrt(1 + gx * gx + gz * gz);
+  }
+  // same masks as the terrain shader (forest / farmland), so trees and villages sit where the ground says so
+  forestAt(x, z, h = this.heightAt(x, z), slope = 1 - this.normalY(x, z)) {
+    const m = this.atlasAt(x, z, NS.mid, 1) + 0.12 * (this.atlasAt(x, z, NS.d1, 0) - 0.5);
+    return smoothstep(0.50, 0.60, m) * smoothstep(6, 25, h) * (1 - smoothstep(900, 1300, h)) * (1 - smoothstep(0.35, 0.55, slope));
+  }
 
   // generate in slices so the page stays responsive on the headset
   async generate(onProgress) {
@@ -67,7 +108,14 @@ export class Terrain {
       if (onProgress) onProgress(Math.min(1, (j0 + rows) / N));
       await new Promise(r => setTimeout(r, 0));
     }
+    this.atlas = makeAtlas();
     this.ready = true;
+  }
+  makeAtlasTexture() {
+    const t = new THREE.DataTexture(this.atlas, ATLAS, ATLAS, THREE.RGBAFormat, THREE.UnsignedByteType);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.generateMipmaps = true; t.anisotropy = 4; t.needsUpdate = true;
+    return t;
   }
 
   // sea-clamped ground height (what you collide with)
@@ -100,7 +148,8 @@ export class Terrain {
 
 // ---------------------------------------------------------------------------------------------- renderer side
 export const SKY_HORIZON = 0xbcd4ea, SKY_TOP = 0x3f78c0;
-export const SUN_DIR = new THREE.Vector3(-0.45, 0.78, -0.35).normalize();
+export const SUN_DIR = new THREE.Vector3(-0.45, 0.62, -0.42).normalize();
+export const FOG_DEN = 1 / 30000;
 
 const VERT = /* glsl */`
 precision highp float; precision highp int;
@@ -137,47 +186,102 @@ void main(){
 
 const FRAG = /* glsl */`
 precision highp float; precision highp int;
-uniform vec3 uSun; uniform vec3 uFog; uniform float uFogDen; uniform float uTime;
-uniform vec2 uHoleC; uniform float uHoleH; uniform vec2 uPlayerW;
+uniform sampler2D uNoise;
+uniform vec3 uSun; uniform vec3 uFog; uniform vec3 uSkyTop; uniform float uFogDen; uniform float uTime;
+uniform vec2 uHoleC; uniform float uHoleH;
 varying vec3 vLocal; varying vec2 vWorld; varying float vRaw; varying vec3 vN;
-float hs(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-float vn(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
-  return mix(mix(hs(i), hs(i+vec2(1.,0.)), f.x), mix(hs(i+vec2(0.,1.)), hs(i+vec2(1.,1.)), f.x), f.y); }
-void main(){
+vec4 nz(vec2 w, float s) { return texture(uNoise, w / s); }
+// bump mapping from screen-space derivatives of a height (metres)
+vec3 bump(vec3 n, float h) {
+  vec3 dpx = dFdx(vLocal), dpy = dFdy(vLocal);
+  float dhx = dFdx(h), dhy = dFdy(h);
+  vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+  float det = dot(dpx, r1);
+  vec3 g = sign(det) * (dhx * r1 + dhy * r2);
+  return normalize(abs(det) * n - g);
+}
+void main() {
   if (uHoleH > 0.0 && abs(vWorld.x - uHoleC.x) < uHoleH && abs(vWorld.y - uHoleC.y) < uHoleH) discard;
   float dist = length(vLocal);
   vec3 n = normalize(vN);
-  float slope = 1.0 - n.y;
-  float h = max(vRaw, 0.0);
-  float near = 1.0 - smoothstep(3000.0, 9000.0, dist);
-  float d1 = vn(vWorld * 0.045) * 0.6 + vn(vWorld * 0.31) * 0.4;
-  float d2 = vn(vWorld * 0.0035);
-  vec3 col;
-  vec3 sand = vec3(0.76, 0.70, 0.52), grass = mix(vec3(0.24, 0.40, 0.15), vec3(0.36, 0.45, 0.20), d2), forest = vec3(0.13, 0.27, 0.12);
-  vec3 rock = vec3(0.42, 0.39, 0.35), snow = vec3(0.93, 0.95, 0.98);
-  col = mix(sand, grass, smoothstep(2.0, 14.0, h));
-  col = mix(col, forest, smoothstep(0.40, 0.75, d2) * smoothstep(20.0, 60.0, h) * (1.0 - smoothstep(500.0, 900.0, h)));
-  col = mix(col, rock * (0.8 + 0.4 * d1), smoothstep(0.10, 0.28, slope) + smoothstep(900.0, 1400.0, h));
-  col = mix(col, snow, smoothstep(1750.0, 2000.0, h + 220.0 * (d1 - 0.5)) * smoothstep(0.55, 0.30, slope + 0.1));
-  col *= mix(1.0, 0.82 + 0.36 * d1, near);
-  float diff = max(dot(n, uSun), 0.0);
-  vec3 lit = col * (0.30 + 0.85 * diff);
-  if (vRaw <= 0.05) {                                         // sea
-    float depth = clamp(-vRaw / 60.0, 0.0, 1.0);
-    vec3 sea = mix(vec3(0.16, 0.45, 0.52), vec3(0.03, 0.17, 0.33), depth);
-    vec2 wp = vWorld * 0.06 + vec2(uTime * 0.4, uTime * 0.27);
-    vec3 wn = normalize(vec3(vn(wp) - 0.5, 3.0, vn(wp.yx * 1.7 + 4.0) - 0.5));
-    vec3 V = normalize(-vLocal); vec3 R = reflect(-uSun, wn);
-    float spec = pow(max(dot(R, V), 0.0), 60.0) * (1.0 - smoothstep(4000.0, 14000.0, dist));
-    float foam = (1.0 - smoothstep(0.0, 6.0, -vRaw)) * (0.5 + 0.5 * vn(vWorld * 0.2 + uTime));
-    lit = sea * (0.55 + 0.55 * max(dot(wn, uSun), 0.0)) + vec3(spec) * 0.9 + vec3(foam) * 0.5;
+  float h = max(vRaw, 0.0), slope = 1.0 - n.y;
+  float near = 1.0 - smoothstep(2500.0, 9000.0, dist), vnear = 1.0 - smoothstep(250.0, 1400.0, dist);
+  float d1 = nz(vWorld, ${NS.d1.toFixed(1)}).r, d2 = nz(vWorld, 61.0).r, d3 = nz(vWorld, 9.3).r;
+  vec4 nMacro = nz(vWorld, ${NS.macro.toFixed(1)}), nMid = nz(vWorld, ${NS.mid.toFixed(1)}), nField = texture(uNoise, vec2(vWorld.x / 1500.0, vWorld.y / 2500.0) + 0.03 * vec2(d1, d1));
+  vec3 Vd = normalize(-vLocal);
+  vec3 col; vec3 lit;
+  if (vRaw <= 0.25) {
+    // ---------------- sea
+    float fade = 1.0 - smoothstep(1500.0, 12000.0, dist);
+    float wh = texture(uNoise, vWorld / 41.0 + vec2(uTime * 0.012, uTime * 0.007)).r + 0.6 * texture(uNoise, vWorld / 14.0 - vec2(uTime * 0.021, -uTime * 0.013)).r;
+    vec3 wn = bump(vec3(0.0, 1.0, 0.0), wh * 0.9 * fade);
+    float fres = 0.02 + 0.98 * pow(1.0 - max(dot(wn, Vd), 0.0), 5.0);
+    vec3 R = reflect(-Vd, wn);
+    vec3 skyR = mix(uFog, uSkyTop, clamp(R.y * 1.8, 0.0, 1.0));
+    float sd = max(dot(R, uSun), 0.0);
+    float spec = pow(sd, 500.0) * 5.0 + pow(sd, 50.0) * 0.18;
+    float depth = clamp(-vRaw / 45.0, 0.0, 1.0);
+    vec3 body = mix(vec3(0.12, 0.46, 0.47), vec3(0.025, 0.13, 0.25), depth) * (0.75 + 0.25 * nMid.r);
+    lit = mix(body * (0.55 + 0.45 * max(dot(wn, uSun), 0.0)), skyR, fres) + vec3(1.0, 0.95, 0.85) * spec;
+    float foam = (1.0 - smoothstep(0.0, 3.5, -vRaw)) * smoothstep(0.42, 0.72, texture(uNoise, vWorld / 23.0 + vec2(uTime * 0.02)).r);
+    lit = mix(lit, vec3(0.92, 0.95, 0.96), foam * 0.5);
+  } else {
+    // ---------------- land
+    float forest = smoothstep(0.50, 0.60, nMid.g + 0.12 * (d1 - 0.5)) * smoothstep(6.0, 25.0, h) * (1.0 - smoothstep(900.0, 1300.0, h)) * (1.0 - smoothstep(0.35, 0.55, slope));
+    float farm = (1.0 - forest) * smoothstep(4.0, 12.0, h) * (1.0 - smoothstep(260.0, 450.0, h)) * (1.0 - smoothstep(0.05, 0.13, slope)) * smoothstep(0.30, 0.50, nMacro.g);
+    vec3 sand = vec3(0.80, 0.74, 0.57) * (0.9 + 0.2 * d2);
+    vec3 grass = mix(vec3(0.33, 0.47, 0.18), vec3(0.52, 0.53, 0.28), smoothstep(0.35, 0.7, nMid.r)) * (0.82 + 0.3 * d2);
+    col = mix(sand, grass, smoothstep(1.5, 6.0, h + 3.0 * (d2 - 0.5)));
+    // farmland: rectangular plots (orientation changes by region), hedges, furrows
+    float rang = floor(nMacro.r * 5.0) * 0.55;
+    vec2 fw = mat2(cos(rang), -sin(rang), sin(rang), cos(rang)) * vWorld + vec2(30.0 * d1, 0.0);
+    vec2 csz = vec2(150.0, 90.0);
+    fw.x += mod(floor(fw.y / csz.y), 2.0) * 61.0 + mod(floor(fw.y / csz.y), 3.0) * 23.0;
+    vec2 ci = floor(fw / csz), fr = fract(fw / csz);
+    float c = fract(sin(dot(ci, vec2(12.9898, 78.233))) * 43758.5453);
+    float c2 = fract(c * 7.31 + 0.13);
+    if (c2 < 0.3) { ci.x = floor(fw.x / (csz.x * 0.5)); fr.x = fract(fw.x / (csz.x * 0.5)); c = fract(sin(dot(ci, vec2(39.3468, 11.135))) * 43758.5453); }   // split plots
+    vec3 fc;
+    if (c < 0.17) fc = vec3(0.74, 0.65, 0.37); else if (c < 0.34) fc = vec3(0.37, 0.50, 0.20);
+    else if (c < 0.50) fc = vec3(0.47, 0.39, 0.28); else if (c < 0.67) fc = vec3(0.52, 0.60, 0.29);
+    else if (c < 0.84) fc = vec3(0.30, 0.43, 0.18); else fc = vec3(0.62, 0.59, 0.43);
+    float furrow = sin(fw.x * (c2 < 0.5 ? 1.4 : 0.0) + fw.y * (c2 < 0.5 ? 0.0 : 1.4));
+    fc *= (0.9 + 0.18 * d1) * (1.0 + 0.06 * furrow * vnear);
+    fc = mix(fc, grass, 0.3 + 0.5 * smoothstep(5000.0, 15000.0, dist));       // muted tones, average out far away (no moire)
+    vec2 edge = min(fr, 1.0 - fr) * csz; float bd = min(edge.x, edge.y), pw = fwidth(bd);
+    float hedge = (1.0 - smoothstep(1.5, 4.5 + pw, bd)) * (1.0 - smoothstep(2500.0, 7000.0, dist));
+    fc = mix(fc, vec3(0.17, 0.27, 0.11), hedge * 0.8);
+    col = mix(col, fc, farm);
+    // forest: dark canopy with crown speckle
+    vec3 fo = mix(vec3(0.12, 0.23, 0.09), vec3(0.21, 0.34, 0.13), d2) * (0.75 + 0.5 * d3 * vnear + 0.25 * (1.0 - vnear));
+    fo = mix(fo, vec3(0.13, 0.20, 0.12), smoothstep(500.0, 900.0, h));          // conifers higher up
+    col = mix(col, fo, forest);
+    // alpine meadow, rock with strata, snow
+    vec3 alp = vec3(0.45, 0.47, 0.30) * (0.85 + 0.3 * d2);
+    col = mix(col, alp, smoothstep(950.0, 1250.0, h + 150.0 * (d1 - 0.5)) * (1.0 - forest));
+    float rockAmt = clamp(smoothstep(0.22, 0.40, slope + 0.1 * (d1 - 0.5)) + smoothstep(1350.0, 1700.0, h + 200.0 * (d1 - 0.5)), 0.0, 1.0);
+    vec3 rock = mix(vec3(0.42, 0.40, 0.37), vec3(0.55, 0.50, 0.44), d1) * (0.82 + 0.3 * sin(h * 0.085 + d1 * 7.0) * 0.5 + 0.25 * d2);
+    col = mix(col, rock, rockAmt);
+    float snow = smoothstep(1780.0, 1980.0, h + 260.0 * (d1 - 0.5)) * (1.0 - smoothstep(0.42, 0.62, slope));
+    col = mix(col, vec3(0.93, 0.95, 0.98) * (0.94 + 0.06 * d2), snow);
+    // lighting: bumped normal, sun + sky / ground ambient
+    float bh = (d2 * 4.0 + d3 * 0.8 * vnear) * near * (1.0 - farm * 0.7) + rockAmt * d1 * 6.0 * near;
+    n = bump(n, bh);
+    float diff = max(dot(n, uSun), 0.0);
+    vec3 amb = mix(vec3(0.30, 0.28, 0.23), vec3(0.52, 0.63, 0.80), 0.5 + 0.5 * n.y);
+    float ao = 1.0 - 0.35 * forest * (1.0 - d3) * vnear;
+    lit = col * (amb * 0.55 * ao + vec3(1.0, 0.95, 0.86) * diff * 0.95);
   }
-  float f = 1.0 - exp(-dist * uFogDen); f = clamp(f * (1.0 + 0.6 * f), 0.0, 1.0);
-  gl_FragColor = vec4(mix(lit, uFog, f), 1.0);
+  // aerial perspective: denser low, sun-tinted towards the sun
+  float sunAmt = max(dot(-Vd, uSun), 0.0);
+  vec3 fogC = mix(uFog, vec3(1.0, 0.93, 0.80), pow(sunAmt, 6.0) * 0.45);
+  float fd = dist * uFogDen;
+  float f = 1.0 - exp(-(fd * fd + fd * 0.25));
+  gl_FragColor = vec4(mix(lit, fogC, clamp(f, 0.0, 1.0)), 1.0);
 }`;
 
 export function buildTerrainMesh(terrain, scene, quads = 96) {
-  const tex = terrain.makeTexture();
+  const tex = terrain.makeTexture(), noise = terrain.makeAtlasTexture();
   const QUADS = quads, HALFQ = QUADS / 2, LEVELS = 6;
   const group = new THREE.Group(); group.frustumCulled = false; group.name = 'terrain'; scene.add(group);
   const levels = [];
@@ -185,11 +289,11 @@ export function buildTerrainMesh(terrain, scene, quads = 96) {
     const cell = TEXEL * Math.pow(2, k);
     const geo = new THREE.PlaneGeometry(QUADS * cell, QUADS * cell, QUADS, QUADS); geo.rotateX(-Math.PI / 2);
     const mat = new THREE.ShaderMaterial({
-      vertexShader: VERT, fragmentShader: FRAG, side: THREE.FrontSide,
+      vertexShader: VERT, fragmentShader: FRAG, side: THREE.FrontSide, polygonOffset: k > 0, polygonOffsetFactor: k * 2, polygonOffsetUnits: k * 8,
       uniforms: {
         uHeight: { value: tex }, uCenterW: { value: new THREE.Vector2() }, uOff: { value: new THREE.Vector2() }, uPlayerY: { value: 0 },
         uCell: { value: cell }, uHalfQ: { value: HALFQ }, uIsOuter: { value: k === LEVELS - 1 ? 1 : 0 },
-        uSun: { value: SUN_DIR }, uFog: { value: new THREE.Color(SKY_HORIZON) }, uFogDen: { value: 1 / 26000 }, uTime: { value: 0 },
+        uSun: { value: SUN_DIR }, uFog: { value: new THREE.Color().setHex(SKY_HORIZON, THREE.LinearSRGBColorSpace) }, uSkyTop: { value: new THREE.Color().setHex(SKY_TOP, THREE.LinearSRGBColorSpace) }, uFogDen: { value: FOG_DEN }, uTime: { value: 0 }, uNoise: { value: noise },
         uHoleC: { value: new THREE.Vector2() }, uHoleH: { value: 0 }, uPlayerW: { value: new THREE.Vector2() },
       },
     });
@@ -205,8 +309,8 @@ export function buildTerrainMesh(terrain, scene, quads = 96) {
       u.uCenterW.value.set(wrapP(L.cx), wrapP(L.cz));
       u.uOff.value.set(L.cx - px, L.cz - pz);
       u.uPlayerY.value = py; u.uTime.value = time;
-      if (k > 0) { const I = levels[k - 1]; u.uHoleC.value.set(wrapP(L.cx) + (I.cx - L.cx), wrapP(L.cz) + (I.cz - L.cz)); u.uHoleH.value = HALFQ * I.cell - 0.01; }
+      if (k > 0) { const I = levels[k - 1]; u.uHoleC.value.set(wrapP(L.cx) + (I.cx - L.cx), wrapP(L.cz) + (I.cz - L.cz)); u.uHoleH.value = HALFQ * I.cell - Math.max(4, I.cell * 0.3); }   // overlap (scaled with the cell size): no cracks between rings
     }
   }
-  return { group, update, levels, setFog(color, den) { for (const L of levels) { L.mat.uniforms.uFog.value.set(color); L.mat.uniforms.uFogDen.value = den; } } };
+  return { group, update, levels, setFog(color, den) { for (const L of levels) { L.mat.uniforms.uFog.value.setHex(color, THREE.LinearSRGBColorSpace); L.mat.uniforms.uFogDen.value = den; } } };
 }
